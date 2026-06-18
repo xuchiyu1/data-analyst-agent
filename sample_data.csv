@@ -1,0 +1,16 @@
+date,region,product,sales,quantity
+2026-01-05,West,Laptop,1200,2
+2026-01-08,East,Phone,800,4
+2026-01-12,West,Phone,400,2
+2026-01-15,North,Laptop,1800,3
+2026-01-20,East,Tablet,600,3
+2026-02-03,West,Laptop,2400,4
+2026-02-10,South,Phone,1000,5
+2026-02-14,North,Tablet,400,2
+2026-02-18,East,Laptop,1200,2
+2026-02-25,South,Tablet,800,4
+2026-03-02,West,Phone,600,3
+2026-03-09,North,Laptop,3000,5
+2026-03-15,East,Phone,1200,6
+2026-03-22,South,Laptop,1800,3
+2026-03-28,West,Tablet,1000,5

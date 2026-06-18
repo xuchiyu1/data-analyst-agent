@@ -1,0 +1,9 @@
+# Python
+__pycache__/
+*.pyc
+
+# Secrets
+.env
+
+# Generated charts (keep sample_data.csv and the demo image sales_analysis.png)
+chart.png
