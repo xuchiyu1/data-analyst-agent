@@ -1,3 +1,4 @@
 anthropic
 pandas
 matplotlib
+streamlit
