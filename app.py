@@ -6,7 +6,7 @@ Run with:  streamlit run app.py
 """
 import streamlit as st
 import pandas as pd
-from agent import describe_dataframe, generate_pandas_code, run_code
+from agent import describe_dataframe, answer_question
 
 # ---------- Page header ----------
 st.title("📊 Data Analyst Agent")
@@ -26,8 +26,7 @@ if file is not None:
     if st.button("Analyze") and question:
         with st.spinner("Thinking..."):
             df_desc = describe_dataframe(df)
-            code = generate_pandas_code(question, df_desc)
-            result, chart_saved = run_code(code, df)
+            code, result, chart_saved = answer_question(question, df_desc, df)
 
         # ---------- 3. Show the answer ----------
         st.subheader("Answer")
