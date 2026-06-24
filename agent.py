@@ -62,6 +62,43 @@ Return only the code: no explanation, no markdown code fences (no ```)."""
     return code
 
 
+# ---------- 3b. Fix code that errored (self-correction) ----------
+def fix_code(question, df_description, broken_code, error_message):
+    """Ask Claude to fix pandas code that raised an error."""
+    client = Anthropic()
+
+    prompt = f"""You are a data analysis assistant. The pandas code below (df is a DataFrame)
+was meant to answer a question but raised an error. Fix it.
+
+DataFrame:
+{df_description}
+
+User question: {question}
+
+Broken code:
+{broken_code}
+
+Error message:
+{error_message}
+
+Return the corrected code only: no explanation, no markdown code fences (no ```)."""
+
+    msg = client.messages.create(
+        model=MODEL,
+        max_tokens=1500,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    code = msg.content[0].text.strip()
+
+    # Same fence-stripping safety as generate_pandas_code.
+    if code.startswith("```"):
+        code = code.strip("`")
+        if code.startswith("python"):
+            code = code[len("python"):]
+        code = code.strip()
+    return code
+
+
 # ---------- 4. Run the generated code ----------
 def run_code(code, df):
     """Execute the code in a controlled namespace; save chart.png if a figure was drawn."""
@@ -78,6 +115,21 @@ def run_code(code, df):
     return local_vars.get("result"), chart_saved
 
 
+# ---------- 4b. Answer with self-correction (the agent loop) ----------
+def answer_question(question, df_description, df, max_retries=2):
+    """Generate code, run it; if it errors, ask Claude to fix the code and retry."""
+    code = generate_pandas_code(question, df_description)
+    for attempt in range(max_retries + 1):          # try at most 1 + max_retries times
+        try:
+            result, chart_saved = run_code(code, df)
+            return code, result, chart_saved          # success -> done
+        except Exception as e:                        # the generated code crashed
+            if attempt == max_retries:                # out of tries -> give up (never loop forever)
+                return code, f"Failed after {max_retries} fixes. Last error: {e}", False
+            print(f"[Attempt {attempt + 1} failed: {e}] asking Claude to fix...")
+            code = fix_code(question, df_description, code, str(e))   # fix, then loop again
+
+
 # ---------- 5. Main loop ----------
 def main():
     df = load_data("sample_data.csv")
@@ -91,9 +143,8 @@ def main():
         question = input("Your question: ").strip()
         if question.lower() == "q":
             break
-        code = generate_pandas_code(question, df_desc)
-        print(f"\n[Generated code] {code}")
-        result, chart_saved = run_code(code, df)
+        code, result, chart_saved = answer_question(question, df_desc, df)
+        print(f"\n[Code]\n{code}")
         print(f"[Answer]\n{result}\n")
         if chart_saved:
             print("Chart saved to chart.png\n")
