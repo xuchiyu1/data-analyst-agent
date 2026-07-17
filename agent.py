@@ -6,6 +6,7 @@ If a chart helps, the agent draws it with matplotlib and saves it to chart.png.
 """
 
 import os
+import sys
 import pandas as pd
 import matplotlib
 matplotlib.use("Agg")  # save figures to a file instead of opening a window
@@ -130,24 +131,157 @@ def answer_question(question, df_description, df, max_retries=2):
             code = fix_code(question, df_description, code, str(e))   # fix, then loop again
 
 
-# ---------- 5. Main loop ----------
+# ---------- 5. Stage 2: tool use (the model decides when to run pandas) ----------
+# Tool definition — tells Claude it has a run_pandas tool it can choose to call.
+PANDAS_TOOL = {
+    "name": "run_pandas",
+    "description": "Run pandas (and matplotlib) code on the dataframe df to answer the user's "
+                   "question. Use this whenever the user asks anything about the data. If the user "
+                   "wants a chart / plot / visualization, draw it with matplotlib — the variable "
+                   "`plt` is available and the app will display the figure.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "code": {
+                "type": "string",
+                "description": "Python code. `df` is the dataframe and `plt` is matplotlib.pyplot. "
+                               "Assign the final text answer to `result`. For a chart, draw it with "
+                               "`plt` (no need to call plt.show()).",
+            }
+        },
+        "required": ["code"],
+    },
+}
+
+
+# A SECOND tool — deterministic (no code execution). Claude chooses THIS for column questions.
+COLUMN_SUMMARY_TOOL = {
+    "name": "column_summary",
+    "description": "Get a quick statistical summary of ONE column (type, count, unique count, "
+                   "min/max/mean for numbers or top values for text). Use this when the user "
+                   "asks about a specific column instead of needing a computed answer.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "column": {"type": "string", "description": "The exact column name to summarize."}
+        },
+        "required": ["column"],
+    },
+}
+
+
+def summarize_column(df, column):
+    """Handler for the column_summary tool — a deterministic function, no code execution."""
+    if column not in df.columns:
+        return f"Column '{column}' not found. Available: {list(df.columns)}"
+    s = df[column]
+    info = {"dtype": str(s.dtype), "count": int(s.count()), "unique": int(s.nunique())}
+    if pd.api.types.is_numeric_dtype(s):
+        info["min"], info["max"], info["mean"] = float(s.min()), float(s.max()), round(float(s.mean()), 2)
+    else:
+        info["top_values"] = s.value_counts().head(3).to_dict()
+    return info
+
+
+# ---------- 5c. Evaluation: the agent grades its own output before returning ----------
+def evaluate(question, answer, chart_saved):
+    """Check the agent's final answer for completeness. Returns (ok, issues)."""
+    issues = []
+    q = question.lower()
+    a = str(answer).lower()
+    if not str(answer).strip() or "error" in a or "failed" in a:
+        issues.append("answer is empty or contains an error")
+    chart_words = ["chart", "plot", "graph", "visuali", "图"]
+    if any(w in q for w in chart_words) and not chart_saved:
+        issues.append("a chart was requested but no chart was produced")
+    return len(issues) == 0, issues
+
+
+def answer_with_tools(question, df_description, df, history=None, max_turns=5):
+    """Multi-tool agent loop WITH MEMORY: Claude chooses between run_pandas and column_summary.
+    Pass the running `history` (list of messages) to keep context across questions in a session;
+    the function returns the updated history so the caller can persist it (e.g. in session state).
+    Returns (final_text, tools_used, chart_saved, history)."""
+    client = Anthropic()
+    if history is None:                      # first question: seed with the data description
+        messages = [{"role": "user",
+                     "content": f"Here is the data:\n{df_description}\n\nQuestion: {question}"}]
+    else:                                    # follow-up: continue the SAME conversation (memory)
+        messages = history
+        messages.append({"role": "user", "content": question})
+    tools_used = []          # which tools Claude chose (for display in the UI)
+    chart_saved = False
+    for _ in range(max_turns):                      # cap to avoid an infinite loop
+        response = client.messages.create(
+            model=MODEL,
+            max_tokens=1500,
+            tools=[PANDAS_TOOL, COLUMN_SUMMARY_TOOL],   # hand Claude BOTH tools
+            messages=messages,
+        )
+        if response.stop_reason == "end_turn":      # Claude thinks it's done
+            text = "".join(b.text for b in response.content if b.type == "text")
+            messages.append({"role": "assistant", "content": response.content})  # remember the answer
+            # --- Evaluation: grade the answer before returning; retry if incomplete ---
+            ok, issues = evaluate(question, text, chart_saved)
+            if not ok:
+                messages.append({"role": "user",
+                                 "content": f"Your answer looks incomplete: {issues}. "
+                                            f"Please fix it and give a complete answer."})
+                continue                                    # loop again instead of returning
+            return text, tools_used, chart_saved, messages
+
+        # Otherwise Claude wants to use a tool:
+        messages.append({"role": "assistant", "content": response.content})
+        tool_results = []
+        for block in response.content:
+            if block.type == "tool_use":
+                tools_used.append(block.name)
+                print(f"[Claude is calling {block.name}]  {block.input}")
+                try:
+                    # DISPATCH by tool name -> different handlers (this is the multi-tool core)
+                    if block.name == "run_pandas":
+                        result, made_chart = run_code(block.input["code"], df)
+                        chart_saved = chart_saved or made_chart
+                    elif block.name == "column_summary":
+                        result = summarize_column(df, block.input["column"])
+                    else:
+                        result = f"Unknown tool: {block.name}"
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": block.id,
+                        "content": str(result),
+                    })
+                except Exception as e:              # feed the error back -> Claude self-corrects
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": block.id,
+                        "content": f"Error: {e}",
+                        "is_error": True,
+                    })
+        messages.append({"role": "user", "content": tool_results})   # results go back to Claude
+
+    return "Reached max turns without a final answer.", tools_used, chart_saved, messages
+
+
+# ---------- 6. Main loop ----------
 def main():
-    df = load_data("sample_data.csv")
+    # Load the CSV path given on the command line, or fall back to the sample.
+    path = sys.argv[1] if len(sys.argv) > 1 else "sample_data.csv"
+    df = load_data(path)
     df_desc = describe_dataframe(df)
 
-    print("=== Data loaded ===")
+    print(f"=== Loaded {path} ===")
     print(df_desc)
     print("\n=== Ask a question (type 'q' to quit) ===\n")
 
+    history = None                                   # session memory across questions
     while True:
         question = input("Your question: ").strip()
         if question.lower() == "q":
             break
-        code, result, chart_saved = answer_question(question, df_desc, df)
-        print(f"\n[Code]\n{code}")
-        print(f"[Answer]\n{result}\n")
-        if chart_saved:
-            print("Chart saved to chart.png\n")
+        answer, tools_used, _, history = answer_with_tools(question, df_desc, df, history)  # multi-tool + memory
+        print(f"[Tools used: {tools_used}]")
+        print(f"[Answer]\n{answer}\n")
 
 
 if __name__ == "__main__":
