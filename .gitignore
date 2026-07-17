@@ -7,3 +7,7 @@ __pycache__/
 
 # Generated charts (keep sample_data.csv and the demo image sales_analysis.png)
 chart.png
+
+.agents/
+.claude/
+__pycache__/
